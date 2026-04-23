@@ -19,17 +19,27 @@ jobs:
           CONTRACT_ID: 'CCDQOQKQA5OGBWD6UIAUPZRIGXJ3MC4GQ5BX3R4DNXKP3M6EYBVYKUE5'
           RPC_URL: 'https://rpc.testnet.minepi.com'
           NETWORK_PASSPHRASE: 'Pi Testnet'
+          MERCHANT_ADDR: 'GD2P7HINKFQ3WY6KHWWK6OKTNEHYKZ6EDM4JNFWBOHU3VRPWVCELYEN7'
           ADMIN_SECRET: ${{ secrets.STELLAR_ADMIN_SECRET }}
         run: |
-          # Ajout de l'identité admin
-          echo "$ADMIN_SECRET" | stellar keys add admin
+          # Setup Admin Identity
+          echo "$ADMIN_SECRET" | stellar keys add admin --force
           
-          # Appel de la fonction process du contrat
-          # On limite à 50 transactions par passage pour éviter les timeouts
-          stellar contract invoke \
-            --id $CONTRACT_ID \
-            --source admin \
-            --network-passphrase "$NETWORK_PASSPHRASE" \
-            --rpc-url "$RPC_URL" \
-            -- \
-            process --limit 50
+          # Process each service (IDs 0, 1, 2)
+          # Note: Adjust IDs according to your contract's registered services
+          for SVC_ID in 0 1 2
+          do
+            echo "--- Processing Service ID: $SVC_ID ---"
+            stellar contract invoke \
+              --id $CONTRACT_ID \
+              --source admin \
+              --network-passphrase "$NETWORK_PASSPHRASE" \
+              --rpc-url "$RPC_URL" \
+              -- \
+              process \
+              --merchant "$MERCHANT_ADDR" \
+              --service_id $SVC_ID \
+              --offset 0 \
+              --limit 50
+          done
+          echo "✅ All active services processed successfully."
