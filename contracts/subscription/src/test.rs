@@ -40,8 +40,9 @@ fn setup() -> Setup<'static> {
     let token = TestTokenClient::new(&env, &token_addr);
     let token_admin = StellarAssetClient::new(&env, &token_addr);
 
-    let contract_id = env.register(SubscriptionContract, (&admin, &token_addr));
+    let contract_id = env.register(SubscriptionContract, (&admin,));
     let client = SubscriptionContractClient::new(&env, &contract_id);
+    client.set_token(&admin, &token_addr.to_string());
 
     let subscriber = Address::generate(&env);
     let subscriber2 = Address::generate(&env);
@@ -309,6 +310,54 @@ fn test_subscribe_with_trial_no_auto_renew() {
     assert_eq!(result.skipped, 1);
 }
 
+// ===========================================================================
+// Merchant Admin
+// ===========================================================================
+
+#[test]
+fn test_deactivate_service() {
+    let s = setup();
+    let svc = register_default_service(&s);
+
+    s.client.deactivate_service(&s.merchant, &svc.service_id);
+
+    let updated = s.client.get_service(&svc.service_id);
+    assert_eq!(updated.is_active, false);
+
+    // Subscribing to inactive service should fail
+    let result = s.client.try_subscribe(&s.subscriber, &svc.service_id, &true);
+    assert_eq!(result, Err(Ok(ContractError::ServiceNotActive)));
+}
+
+#[test]
+fn test_update_service() {
+    let s = setup();
+    let svc = register_default_service(&s);
+
+    let NEW_PRICE = 2_000;
+    let NEW_NAME = String::from_str(&s.env, "Deluxe Plan");
+    
+    s.client.update_service(&s.merchant, &svc.service_id, &NEW_PRICE, &NEW_NAME);
+
+    let updated = s.client.get_service(&svc.service_id);
+    assert_eq!(updated.price, NEW_PRICE);
+    assert_eq!(updated.name, NEW_NAME);
+}
+
+#[test]
+fn test_merchant_admin_auth_checks() {
+    let s = setup();
+    let svc = register_default_service(&s);
+
+    // Wrong merchant cannot deactivate
+    let r1 = s.client.try_deactivate_service(&s.merchant2, &svc.service_id);
+    assert_eq!(r1, Err(Ok(ContractError::NotServiceOwner)));
+
+    // Wrong merchant cannot update
+    let r2 = s.client.try_update_service(&s.merchant2, &svc.service_id, &2000, &String::from_str(&s.env, "deluxe"));
+    assert_eq!(r2, Err(Ok(ContractError::NotServiceOwner)));
+}
+
 #[test]
 fn test_subscribe_trial_abuse_blocked() {
     let s = setup();
@@ -331,9 +380,14 @@ fn test_subscribe_trial_abuse_blocked() {
         .try_subscribe(&s.subscriber, &svc.service_id, &false);
     assert_eq!(result, Err(Ok(ContractError::AlreadySubscribed)));
 
-    // But re-subscribing with auto_renew=true should work
+    // But re-subscribing with auto_renew=true should work, but WITHOUT a second trial
     let sub2 = s.client.subscribe(&s.subscriber, &svc.service_id, &true);
     assert_eq!(sub2.auto_renew, true);
+    assert_eq!(sub2.trial_period_secs, 0);
+
+    // Immediate charge happened because there's no trial
+    assert_eq!(s.token.balance(&s.subscriber), INITIAL_BALANCE - PRICE);
+    assert_eq!(s.token.balance(&s.merchant), PRICE);
 }
 
 #[test]
@@ -712,8 +766,22 @@ fn test_process_insufficient_funds() {
     assert_eq!(result.failed, 1);
     assert_eq!(result.skipped, 0);
 
+    // Grace period: should still be auto-renewing after 1 failure
     let sub = s.client.get_subscription(&s.subscriber, &0);
-    assert_eq!(sub.auto_renew, false);
+    assert_eq!(sub.auto_renew, true);
+    assert_eq!(sub.failed_attempts, 1);
+
+    // Fail again
+    s.client.process(&s.merchant, &svc.service_id, &0, &100);
+    let sub2 = s.client.get_subscription(&s.subscriber, &0);
+    assert_eq!(sub2.auto_renew, true);
+    assert_eq!(sub2.failed_attempts, 2);
+
+    // Third failure: now it cancels
+    s.client.process(&s.merchant, &svc.service_id, &0, &100);
+    let sub3 = s.client.get_subscription(&s.subscriber, &0);
+    assert_eq!(sub3.auto_renew, false);
+    assert_eq!(sub3.failed_attempts, 3);
 }
 
 #[test]

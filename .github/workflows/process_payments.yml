@@ -1,0 +1,35 @@
+name: PiRC2 Daily Payment Processor
+
+on:
+  schedule:
+    - cron: '0 8 * * *' # Exécution tous les jours à 08:00 UTC
+  workflow_dispatch: # Permet de le lancer manuellement si besoin
+
+jobs:
+  process_payments:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Stellar CLI
+        run: |
+          curl -sSL https://raw.githubusercontent.com/stellar/stellar-cli/main/install.sh | sh
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      - name: Process Subscriptions
+        env:
+          CONTRACT_ID: 'CCDQOQKQA5OGBWD6UIAUPZRIGXJ3MC4GQ5BX3R4DNXKP3M6EYBVYKUE5'
+          RPC_URL: 'https://rpc.testnet.minepi.com'
+          NETWORK_PASSPHRASE: 'Pi Testnet'
+          ADMIN_SECRET: ${{ secrets.STELLAR_ADMIN_SECRET }}
+        run: |
+          # Ajout de l'identité admin
+          echo "$ADMIN_SECRET" | stellar keys add admin
+          
+          # Appel de la fonction process du contrat
+          # On limite à 50 transactions par passage pour éviter les timeouts
+          stellar contract invoke \
+            --id $CONTRACT_ID \
+            --source admin \
+            --network-passphrase "$NETWORK_PASSPHRASE" \
+            --rpc-url "$RPC_URL" \
+            -- \
+            process --limit 50

@@ -53,6 +53,7 @@ pub enum DataKey {
     SubscriberSubs(Address),
     ServiceSubs(u64),
     SubServicePair(Address, u64),
+    TrialUsed(Address, u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -85,6 +86,7 @@ pub struct Subscription {
     pub auto_renew: bool,
     pub service_end_ts: u64,
     pub next_charge_ts: u64,
+    pub failed_attempts: u32,
     pub created_at: u64,
 }
 
@@ -158,7 +160,10 @@ fn checked_add_ts(a: u64, b: u64) -> Result<u64, ContractError> {
 }
 
 fn get_token(env: &Env) -> Address {
-    env.storage().instance().get(&DataKey::Token).unwrap()
+    env.storage()
+        .instance()
+        .get(&DataKey::Token)
+        .expect("Token not set. Admin must call set_token first.")
 }
 
 fn do_approve(
@@ -224,12 +229,23 @@ fn do_approve(
 impl SubscriptionContract {
     // ---- Constructor ------------------------------------------------------
 
-    pub fn __constructor(env: Env, admin: Address, token: Address) {
+    pub fn __constructor(env: Env, admin: Address) {
         env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage().instance().set(&DataKey::Token, &token);
         env.storage().instance().set(&DataKey::NextServiceId, &0u64);
         env.storage().instance().set(&DataKey::NextSubId, &0u64);
         bump_instance(&env);
+    }
+
+    pub fn set_token(env: Env, admin: Address, token_addr: String) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        if admin != stored_admin {
+            return Err(ContractError::Unauthorized);
+        }
+        let token = Address::from_string(&token_addr);
+        env.storage().instance().set(&DataKey::Token, &token);
+        bump_instance(&env);
+        Ok(())
     }
 
     // ---- Service management -----------------------------------------------
@@ -338,8 +354,12 @@ impl SubscriptionContract {
         }
 
         // ---- Dedup check ----
+        // Prevent repeated free trial: check TrialUsed flag
+        let tu_key = DataKey::TrialUsed(subscriber.clone(), service_id);
+        let was_trial_used = env.storage().persistent().has(&tu_key);
+
         let pair_key = DataKey::SubServicePair(subscriber.clone(), service_id);
-        let had_trial = if let Some(existing_sub_id) =
+        if let Some(existing_sub_id) =
             env.storage().persistent().get::<_, u64>(&pair_key)
         {
             bump_persistent(&env, &pair_key, service.period_secs);
@@ -349,18 +369,7 @@ impl SubscriptionContract {
                 if existing.auto_renew || env.ledger().timestamp() < existing.service_end_ts {
                     return Err(ContractError::AlreadySubscribed);
                 }
-                existing.trial_period_secs > 0
-            } else {
-                false
             }
-        } else {
-            false
-        };
-
-        // Prevent repeated free trial: if the subscriber already used a trial
-        // for this service, they cannot re-subscribe without auto_renew.
-        if had_trial && !auto_renew && service.trial_period_secs > 0 {
-            return Err(ContractError::AlreadySubscribed);
         }
 
         let now = env.ledger().timestamp();
@@ -368,7 +377,8 @@ impl SubscriptionContract {
         let token = get_token(&env);
         let token_client = TokenClient::new(&env, &token);
 
-        let has_trial = service.trial_period_secs > 0;
+        // A subscription has a trial if the service offers it AND the user hasn't used it before
+        let has_trial = service.trial_period_secs > 0 && !was_trial_used;
 
         let sub = if has_trial {
             let trial_end = checked_add_ts(now, service.trial_period_secs)?;
@@ -404,6 +414,7 @@ impl SubscriptionContract {
                 auto_renew,
                 service_end_ts: trial_end,
                 next_charge_ts: trial_end,
+                failed_attempts: 0,
                 created_at: now,
             }
         } else {
@@ -437,6 +448,7 @@ impl SubscriptionContract {
                 auto_renew,
                 service_end_ts: period_end,
                 next_charge_ts: period_end,
+                failed_attempts: 0,
                 created_at: now,
             }
         };
@@ -449,6 +461,12 @@ impl SubscriptionContract {
 
         env.storage().persistent().set(&pair_key, &sub_id);
         bump_persistent(&env, &pair_key, ps);
+
+        // Mark trial as used if applicable
+        if has_trial {
+            env.storage().persistent().set(&tu_key, &true);
+            bump_persistent(&env, &tu_key, ps);
+        }
 
         // Append to subscriber's list
         let ss_key = DataKey::SubscriberSubs(subscriber.clone());
@@ -712,6 +730,7 @@ impl SubscriptionContract {
                 };
                 sub.next_charge_ts = new_next;
                 sub.service_end_ts = new_next;
+                sub.failed_attempts = 0; // Reset on success
                 env.storage().persistent().set(&sub_key, &sub);
                 bump_persistent(&env, &sub_key, sub.period_secs);
                 charged += 1;
@@ -748,7 +767,10 @@ impl SubscriptionContract {
                     );
                 }
             } else {
-                sub.auto_renew = false;
+                sub.failed_attempts += 1;
+                if sub.failed_attempts >= 3 {
+                    sub.auto_renew = false;
+                }
                 env.storage().persistent().set(&sub_key, &sub);
                 bump_persistent(&env, &sub_key, sub.period_secs);
                 failed += 1;
@@ -786,6 +808,8 @@ impl SubscriptionContract {
             .get(&sub_key)
             .ok_or(ContractError::SubscriptionNotFound)?;
 
+        bump_persistent(&env, &sub_key, sub.period_secs);
+
         if caller != sub.subscriber {
             let svc_key = DataKey::Service(sub.service_id);
             let service: Service = env
@@ -793,6 +817,7 @@ impl SubscriptionContract {
                 .persistent()
                 .get(&svc_key)
                 .ok_or(ContractError::ServiceNotFound)?;
+            bump_persistent(&env, &svc_key, service.period_secs);
             if caller != service.merchant {
                 return Err(ContractError::Unauthorized);
             }
@@ -811,11 +836,19 @@ impl SubscriptionContract {
             .get(&ss_key)
             .unwrap_or_else(|| Vec::new(&env));
 
+        if sub_ids.len() > 0 {
+            // Bump the list itself, use a default period since we don't know the service yet
+            // or just use a fixed 30 days.
+            env.storage().persistent().extend_ttl(&ss_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_MIN);
+        }
+
         let mut result: Vec<Subscription> = Vec::new(&env);
         for i in 0..sub_ids.len() {
             let sid = sub_ids.get(i).unwrap();
-            if let Some(sub) = env.storage().persistent().get::<_, Subscription>(&DataKey::Sub(sid))
+            let sub_key = DataKey::Sub(sid);
+            if let Some(sub) = env.storage().persistent().get::<_, Subscription>(&sub_key)
             {
+                bump_persistent(&env, &sub_key, sub.period_secs);
                 result.push_back(sub);
             }
         }
@@ -847,12 +880,16 @@ impl SubscriptionContract {
             .get(&svc_subs_key)
             .unwrap_or_else(|| Vec::new(&env));
 
+        bump_persistent(&env, &svc_subs_key, service.period_secs);
+
         let mut result: Vec<Subscription> = Vec::new(&env);
         for i in 0..sub_ids.len() {
             let sid = sub_ids.get(i).unwrap();
+            let sub_key = DataKey::Sub(sid);
             if let Some(sub) =
-                env.storage().persistent().get::<_, Subscription>(&DataKey::Sub(sid))
+                env.storage().persistent().get::<_, Subscription>(&sub_key)
             {
+                bump_persistent(&env, &sub_key, sub.period_secs);
                 result.push_back(sub);
             }
         }
@@ -861,10 +898,13 @@ impl SubscriptionContract {
 
     pub fn get_service(env: Env, service_id: u64) -> Result<Service, ContractError> {
         let svc_key = DataKey::Service(service_id);
-        env.storage()
+        let svc: Service = env.storage()
             .persistent()
             .get(&svc_key)
-            .ok_or(ContractError::ServiceNotFound)
+            .ok_or(ContractError::ServiceNotFound)?;
+        
+        bump_persistent(&env, &svc_key, svc.period_secs);
+        Ok(svc)
     }
 
     pub fn get_merchant_services(env: Env, merchant: Address) -> Vec<Service> {
@@ -875,12 +915,18 @@ impl SubscriptionContract {
             .get(&ms_key)
             .unwrap_or_else(|| Vec::new(&env));
 
+        if svc_ids.len() > 0 {
+            env.storage().persistent().extend_ttl(&ms_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_MIN);
+        }
+
         let mut result: Vec<Service> = Vec::new(&env);
         for i in 0..svc_ids.len() {
             let sid = svc_ids.get(i).unwrap();
+            let s_key = DataKey::Service(sid);
             if let Some(svc) =
-                env.storage().persistent().get::<_, Service>(&DataKey::Service(sid))
+                env.storage().persistent().get::<_, Service>(&s_key)
             {
+                bump_persistent(&env, &s_key, svc.period_secs);
                 result.push_back(svc);
             }
         }
@@ -890,18 +936,89 @@ impl SubscriptionContract {
     pub fn is_subscription_active(env: Env, subscriber: Address, service_id: u64) -> bool {
         let pair_key = DataKey::SubServicePair(subscriber, service_id);
         let sub_id: u64 = match env.storage().persistent().get(&pair_key) {
-            Some(id) => id,
+            Some(id) => {
+                // We don't have the period here easily, just use floor
+                env.storage().persistent().extend_ttl(&pair_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_MIN);
+                id
+            },
             None => return false,
         };
+        let sub_key = DataKey::Sub(sub_id);
         let sub: Subscription = match env
             .storage()
             .persistent()
-            .get(&DataKey::Sub(sub_id))
+            .get::<DataKey, Subscription>(&sub_key)
         {
-            Some(s) => s,
+            Some(s) => {
+                bump_persistent(&env, &sub_key, s.period_secs);
+                s
+            },
             None => return false,
         };
         env.ledger().timestamp() < sub.service_end_ts
+    }
+
+    pub fn deactivate_service(env: Env, merchant: Address, service_id: u64) -> Result<(), ContractError> {
+        merchant.require_auth();
+
+        let svc_key = DataKey::Service(service_id);
+        let mut service: Service = env
+            .storage()
+            .persistent()
+            .get(&svc_key)
+            .ok_or(ContractError::ServiceNotFound)?;
+
+        if service.merchant != merchant {
+            return Err(ContractError::NotServiceOwner);
+        }
+
+        service.is_active = false;
+        env.storage().persistent().set(&svc_key, &service);
+        bump_persistent(&env, &svc_key, service.period_secs);
+        bump_instance(&env);
+
+        env.events().publish((symbol_short!("srv_deac"),), service_id);
+
+        Ok(())
+    }
+
+    pub fn update_service(
+        env: Env,
+        merchant: Address,
+        service_id: u64,
+        price: i128,
+        name: String,
+    ) -> Result<Service, ContractError> {
+        merchant.require_auth();
+
+        if price <= 0 {
+            return Err(ContractError::InvalidPrice);
+        }
+        if name.len() == 0 {
+            return Err(ContractError::InvalidServiceName);
+        }
+
+        let svc_key = DataKey::Service(service_id);
+        let mut service: Service = env
+            .storage()
+            .persistent()
+            .get(&svc_key)
+            .ok_or(ContractError::ServiceNotFound)?;
+
+        if service.merchant != merchant {
+            return Err(ContractError::NotServiceOwner);
+        }
+
+        service.price = price;
+        service.name = name;
+        
+        env.storage().persistent().set(&svc_key, &service);
+        bump_persistent(&env, &svc_key, service.period_secs);
+        bump_instance(&env);
+
+        env.events().publish((symbol_short!("srv_upd"),), service.clone());
+
+        Ok(service)
     }
 
     // ---- Admin ------------------------------------------------------------
